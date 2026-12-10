@@ -27,8 +27,6 @@ import android.net.wifi.WifiConfiguration;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.preference.PreferenceManager;
@@ -84,8 +82,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import com.stryker.terminal.bridge.StrykerLog;
@@ -113,6 +113,34 @@ public class Core {
     public SQLiteDatabase db;
     public SQLiteDatabase dbCodename;
     public SQLiteDatabase dbAdapters;
+
+    // --- perf caches (see PERFORMANCE-10X.md) ---
+    // Each `su` spawn and each SQLite LIKE-scan is expensive; these caches
+    // collapse repeated checks (tool presence, /proc/mounts, vendor lookups,
+    // exploit-list parsing) into one computation with explicit invalidation
+    // whenever the underlying fact changes through this class.
+    private final TtlCache<String, Boolean> toolInstalledCache = new TtlCache<>(15_000, 32);
+    private volatile ArrayList<String> mountSnapshot;
+    private volatile long mountSnapshotAtNanos;
+    private static final long MOUNT_CACHE_TTL_MS = 1500;
+    private final Object dbLock = new Object();
+    private final Map<String, String> vendorCache = Collections.synchronizedMap(
+            new LinkedHashMap<String, String>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                    return size() > 512;
+                }
+            });
+    private final Map<String, String> codenameCache = Collections.synchronizedMap(
+            new LinkedHashMap<String, String>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                    return size() > 512;
+                }
+            });
+    private volatile ArrayList<Exploit> exploitsCache;
+    private final Object exploitsLock = new Object();
+    private volatile ArrayList<String> normalizedRoutersCache;
 
     private com.zalexdev.stryker.engine.EngineType engineOverride;
 
@@ -270,6 +298,16 @@ public class Core {
     public void putBoolean(String key, boolean value) {
         isNull(key);
         preferences.edit().putBoolean(key, value).apply();
+        String tool = prefKeyToTool(key);
+        if (tool != null) toolInstalledCache.invalidate(tool);
+    }
+
+    private static String prefKeyToTool(String key) {
+        if ("msf".equals(key)) return "metasploit";
+        if ("nuclei".equals(key)) return "nuclei";
+        if ("hydra".equals(key)) return "hydra";
+        if ("cameradar".equals(key)) return "cameradar";
+        return null;
     }
 
     public void remove(String key) {
@@ -368,6 +406,7 @@ public class Core {
         ArrayList<String> exploits = getListString("exploits");
         exploits.add(parseExploit(exploit));
         putListString("exploits",exploits);
+        synchronized (exploitsLock) { exploitsCache = null; }
     }
     public String parseExploit(Exploit exploit){
         JSONObject exp = new JSONObject();
@@ -388,7 +427,7 @@ public class Core {
         Exploit t = new Exploit();
         ArrayList<Exploit> exploits = getExploits();
         for (Exploit e: exploits){
-            if (e.getTitle().equals(title)){
+            if (title != null && title.equals(e.getTitle())){
                 t = e;
                 break;
             }
@@ -405,6 +444,7 @@ public class Core {
         ArrayList<String> exploits = getListString("exploits");
         exploits.remove(id);
         putListString("exploits",exploits);
+        synchronized (exploitsLock) { exploitsCache = null; }
     }
     public Exploit unparseExploit(String exploitstring){
         Exploit exploit = new Exploit();
@@ -419,53 +459,75 @@ public class Core {
         } catch (JSONException e) {e.printStackTrace();}
         return exploit;
     }
+    private static Exploit defaultExploit(String title, String path, String args, String pattern) {
+        Exploit e = new Exploit();
+        e.setTitle(title);
+        e.setPath(path);
+        e.setArgs(args);
+        e.setIssystem(true);
+        e.setSuccesspatern(pattern);
+        e.setLang("Python");
+        return e;
+    }
+
+    private static Exploit copyExploit(Exploit e) {
+        Exploit c = new Exploit();
+        c.path = e.path;
+        c.lang = e.lang;
+        c.title = e.title;
+        c.successpatern = e.successpatern;
+        c.args = e.args;
+        c.ip = e.ip;
+        c.port = e.port;
+        c.gw = e.gw;
+        c.mask = e.mask;
+        c.mac = e.mac;
+        c.issystem = e.issystem;
+        c.command = e.command;
+        return c;
+    }
+
+    /**
+     * Exploit list, parsed once and cached. Callers always receive deep
+     * copies: several call sites mutate the returned objects (setIp/setGw/
+     * setCommand before launching), and those mutations must never leak
+     * into the cached prototypes or the next caller.
+     */
     public ArrayList<Exploit> getExploits(){
-        ArrayList<Exploit> list= new ArrayList<>();
-        ArrayList<String> exploits = getListString("exploits");
-        for (String e : exploits){
-            list.add(unparseExploit(e));
+        synchronized (exploitsLock) {
+            if (exploitsCache != null) {
+                ArrayList<Exploit> copies = new ArrayList<>(exploitsCache.size());
+                for (Exploit e : exploitsCache) copies.add(copyExploit(e));
+                return copies;
+            }
+            ArrayList<Exploit> list = new ArrayList<>();
+            HashSet<String> titles = new HashSet<>();
+            for (String raw : getListString("exploits")) {
+                Exploit parsed = unparseExploit(raw);
+                list.add(parsed);
+                if (parsed.getTitle() != null) titles.add(parsed.getTitle());
+            }
+            // Seed bundled defaults. (Previously: 4x list.toString().contains()
+            // scans over every stored JSON blob, and seeded items only showed
+            // up on the *next* call. Now checked against a title set and
+            // included immediately.)
+            Exploit[] defaults = {
+                    defaultExploit("EternalBlue", "eternalscan.py", " {IP}", "VUNLFOUNDED"),
+                    defaultExploit("SMBGhost", "ghostscanner.py", " {IP}", "VUNLFOUNDED"),
+                    defaultExploit("Bluekeep", "bluekeepscan.py", " {IP}", "VULNERABLE"),
+                    defaultExploit("CVE-2022-27255", "checker.py", " {IP} {PORT}", "Target vulnerable"),
+            };
+            for (Exploit d : defaults) {
+                if (!titles.contains(d.getTitle())) {
+                    saveExploit(d);
+                    list.add(d);
+                }
+            }
+            exploitsCache = list;
+            ArrayList<Exploit> copies = new ArrayList<>(list.size());
+            for (Exploit e : list) copies.add(copyExploit(e));
+            return copies;
         }
-        if (!exploits.toString().contains("EternalBlue")){
-            Exploit eternal = new Exploit();
-            eternal.setTitle("EternalBlue");
-            eternal.setPath("eternalscan.py");
-            eternal.setArgs(" {IP}");
-            eternal.setIssystem(true);
-            eternal.setSuccesspatern("VUNLFOUNDED");
-            eternal.setLang("Python");
-            saveExploit(eternal);
-        }
-        if (!exploits.toString().contains("SMBGhost")){
-            Exploit ghost = new Exploit();
-            ghost.setTitle("SMBGhost");
-            ghost.setPath("ghostscanner.py");
-            ghost.setArgs(" {IP}");
-            ghost.setIssystem(true);
-            ghost.setSuccesspatern("VUNLFOUNDED");
-            ghost.setLang("Python");
-            saveExploit(ghost);
-        }
-        if (!exploits.toString().contains("Bluekeep")){
-            Exploit blue = new Exploit();
-            blue.setTitle("Bluekeep");
-            blue.setPath("bluekeepscan.py");
-            blue.setArgs(" {IP}");
-            blue.setIssystem(true);
-            blue.setSuccesspatern("VULNERABLE");
-            blue.setLang("Python");
-            saveExploit(blue);
-        }
-        if (!exploits.toString().contains("CVE-2022-27255")){
-            Exploit cve = new Exploit();
-            cve.setTitle("CVE-2022-27255");
-            cve.setPath("checker.py");
-            cve.setArgs(" {IP} {PORT}");
-            cve.setIssystem(true);
-            cve.setSuccesspatern("Target vulnerable");
-            cve.setLang("Python");
-            saveExploit(cve);
-        }
-        return list;
     }
 
     public static boolean isArm64() {
@@ -580,11 +642,23 @@ public class Core {
         for (String m : heuristicModels()) {
             if (needle.contains(m)) return true;
         }
-        for (String m : getRouters()) {
-            String v = normalizeModel(m);
-            if (!v.isEmpty() && needle.contains(v)) return true;
+        for (String v : normalizedRouters()) {
+            if (needle.contains(v)) return true;
         }
         return false;
+    }
+
+    private ArrayList<String> normalizedRouters() {
+        ArrayList<String> cached = normalizedRoutersCache;
+        if (cached == null) {
+            cached = new ArrayList<>();
+            for (String m : getRouters()) {
+                String v = normalizeModel(m);
+                if (!v.isEmpty()) cached.add(v);
+            }
+            normalizedRoutersCache = cached;
+        }
+        return cached;
     }
 
     public void installApplication(Context context, String filePath) {
@@ -631,26 +705,97 @@ public class Core {
         return CHROOT_ROOT + (guestPath.startsWith("/") ? guestPath : "/" + guestPath);
     }
 
-    public boolean isToolInstalled(String tool){
-        switch (tool) {
-            case "metasploit": return getBoolean("msf")
-                    || guestFileExists("/opt/metasploit-framework/msfconsole",
-                                       "/usr/local/bin/msfconsole")
-                    || hasBinary("msfconsole");
-            case "nuclei": return getBoolean("nuclei")
-                    || guestFileExists("/usr/bin/nuclei", "/usr/local/bin/nuclei")
-                    || hasBinary("nuclei");
-            case "hydra": return getBoolean("hydra")
-                    || guestFileExists("/usr/bin/hydra", "/usr/local/bin/hydra")
-                    || hasBinary("hydra");
-            case "cameradar": return getBoolean("cameradar")
-                    || guestFileExists("/usr/bin/cameradar", "/usr/local/bin/cameradar")
-                    || hasBinary("cameradar");
-            case "searchsploit": return guestFileExists("/opt/exploitdb/searchsploit",
-                                       "/usr/local/bin/searchsploit")
-                    || hasBinary("searchsploit");
-            default: return false;
+    private static final class ToolSpec {
+        final String prefKey;      // nullable: "installed" flag set by installers
+        final String[] guestPaths; // candidate locations inside the guest
+        final String binary;       // resolved via `command -v` inside the guest
+
+        ToolSpec(String prefKey, String binary, String... guestPaths) {
+            this.prefKey = prefKey;
+            this.binary = binary;
+            this.guestPaths = guestPaths;
         }
+    }
+
+    private static final Map<String, ToolSpec> TOOL_SPECS = new LinkedHashMap<>();
+    static {
+        TOOL_SPECS.put("metasploit", new ToolSpec("msf", "msfconsole",
+                "/opt/metasploit-framework/msfconsole", "/usr/local/bin/msfconsole"));
+        TOOL_SPECS.put("nuclei", new ToolSpec("nuclei", "nuclei",
+                "/usr/bin/nuclei", "/usr/local/bin/nuclei"));
+        TOOL_SPECS.put("hydra", new ToolSpec("hydra", "hydra",
+                "/usr/bin/hydra", "/usr/local/bin/hydra"));
+        TOOL_SPECS.put("cameradar", new ToolSpec("cameradar", "cameradar",
+                "/usr/bin/cameradar", "/usr/local/bin/cameradar"));
+        TOOL_SPECS.put("searchsploit", new ToolSpec(null, "searchsploit",
+                "/opt/exploitdb/searchsploit", "/usr/local/bin/searchsploit"));
+    }
+
+    private static String toolCondition(ToolSpec spec) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : spec.guestPaths) {
+            if (sb.length() > 0) sb.append(" || ");
+            sb.append("[ -e ").append(Apt.shellQuote(p)).append(" ]");
+        }
+        if (sb.length() > 0) sb.append(" || ");
+        sb.append("command -v ").append(Apt.shellQuote(spec.binary)).append(" >/dev/null 2>&1");
+        return sb.toString();
+    }
+
+    public void invalidateToolCache() {
+        toolInstalledCache.invalidateAll();
+    }
+
+    /**
+     * Batched tool-presence check: every not-yet-known tool is tested by ONE
+     * guest shell invocation (previously each tool cost up to two `su`
+     * spawns — guestFileExists + hasBinary — and a screen listing 5 tools
+     * cost up to 10). Results are cached for 15s and invalidated by
+     * {@link #uninstallTool}, by installers setting their pref flag (see
+     * {@link #putBoolean}), and by {@link #mountCore()}.
+     */
+    public LinkedHashMap<String, Boolean> isToolsInstalled(String... tools) {
+        LinkedHashMap<String, Boolean> result = new LinkedHashMap<>();
+        if (tools == null || tools.length == 0) return result;
+        ArrayList<String> toQuery = new ArrayList<>();
+        ArrayList<ToolSpec> specs = new ArrayList<>();
+        for (String tool : tools) {
+            if (tool == null || result.containsKey(tool)) continue;
+            ToolSpec spec = TOOL_SPECS.get(tool);
+            if (spec == null) {
+                result.put(tool, Boolean.FALSE);
+                continue;
+            }
+            if (spec.prefKey != null && getBoolean(spec.prefKey)) {
+                result.put(tool, Boolean.TRUE);
+                continue;
+            }
+            Boolean cached = toolInstalledCache.get(tool);
+            if (cached != null) {
+                result.put(tool, cached);
+                continue;
+            }
+            toQuery.add(tool);
+            specs.add(spec);
+            result.put(tool, Boolean.FALSE); // default until the batch answers
+        }
+        if (!toQuery.isEmpty()) {
+            ArrayList<String> conditions = new ArrayList<>(specs.size());
+            for (ToolSpec spec : specs) conditions.add(toolCondition(spec));
+            ArrayList<String> out = customChrootCommand(ProbeScript.buildScript(conditions), true);
+            int[] codes = ProbeScript.parseProbeOutput(out, conditions.size());
+            for (int i = 0; i < toQuery.size(); i++) {
+                boolean installed = codes[i] == ProbeScript.YES;
+                result.put(toQuery.get(i), installed);
+                toolInstalledCache.put(toQuery.get(i), installed);
+            }
+        }
+        return result;
+    }
+
+    public boolean isToolInstalled(String tool){
+        if (tool == null) return false;
+        return Boolean.TRUE.equals(isToolsInstalled(tool).get(tool));
     }
 
     public boolean uninstallTool(String tool){
@@ -685,6 +830,7 @@ public class Core {
         }
         deleteModule(tool);
         remove("install_status_" + tool);
+        toolInstalledCache.invalidate(tool);
         return !isToolInstalled(tool);
     }
 
@@ -737,26 +883,67 @@ public class Core {
     }
     public Boolean mountCore(){
         customMegaCommand("/data/data/com.zalexdev.stryker/files/bootroot");
+        invalidateMountCache();
         boolean mounted = isMounted();
         if (mounted) {
+            invalidateToolCache();
             try { GuestCore.ensure(this); } catch (Throwable ignored) {}
         }
         return mounted;
     }
     public boolean hasLegacyChroot(){
         if (isRootless()) return false;
-        if (checkFile(CHROOT_MARKER)) return false;
-        for (String m : LEGACY_CHROOT_MARKERS) {
-            if (checkFile(CHROOT_ROOT + "/" + m)) return true;
+        // One batched probe instead of up to 3 sequential su spawns (each
+        // of which used to retry 3x with 1.2s sleeps on failure).
+        String[] paths = new String[1 + LEGACY_CHROOT_MARKERS.length];
+        paths[0] = CHROOT_MARKER;
+        for (int i = 0; i < LEGACY_CHROOT_MARKERS.length; i++) {
+            paths[1 + i] = CHROOT_ROOT + "/" + LEGACY_CHROOT_MARKERS[i];
+        }
+        Presence[] found = probePaths("-f", paths);
+        if (found[0] == Presence.YES) return false;
+        for (int i = 1; i < found.length; i++) {
+            if (found[i] == Presence.YES) return true;
         }
         return false;
+    }
+
+    /**
+     * Cached {@code /proc/mounts} snapshot. Previously every mountsUnder /
+     * isMounted / mountTableReadable call spawned its own `su` to cat the
+     * file — a single safeDeleteTree cost 2 spawns, unmountCore 2, and the
+     * purge loop up to 10 more. Now a burst of checks within
+     * {@link #MOUNT_CACHE_TTL_MS} shares one read. Mount/unmount through
+     * this class invalidates explicitly; {@link #safeDeleteTree} forces a
+     * fresh read before deciding a tree is safe to delete.
+     */
+    private ArrayList<String> mountSnapshot() {
+        ArrayList<String> snap = mountSnapshot;
+        if (snap != null
+                && System.nanoTime() - mountSnapshotAtNanos
+                        < MOUNT_CACHE_TTL_MS * 1_000_000L) {
+            return snap;
+        }
+        return refreshMountSnapshot();
+    }
+
+    private ArrayList<String> refreshMountSnapshot() {
+        ArrayList<String> lines = customCommand("cat /proc/mounts", true);
+        ArrayList<String> snap = lines == null ? new ArrayList<>() : new ArrayList<>(lines);
+        mountSnapshot = snap;
+        mountSnapshotAtNanos = System.nanoTime();
+        return snap;
+    }
+
+    public void invalidateMountCache() {
+        mountSnapshot = null;
     }
 
     public ArrayList<String> mountsUnder(String path) {
         ArrayList<String> mounts = new ArrayList<>();
         if (path == null || path.isEmpty()) return mounts;
         String root = path.endsWith("/") ? path.substring(0, path.length() - 1) : path;
-        for (String s : customCommand("cat /proc/mounts", true)) {
+        for (String s : mountSnapshot()) {
             if (s == null) continue;
             String[] parts = s.trim().split("\\s+");
             if (parts.length < 2) continue;
@@ -767,7 +954,7 @@ public class Core {
     }
 
     private boolean mountTableReadable() {
-        for (String s : customCommand("cat /proc/mounts", true)) {
+        for (String s : mountSnapshot()) {
             if (s != null && s.contains(" / ")) return true;
         }
         return false;
@@ -778,6 +965,9 @@ public class Core {
             logger.writeLine("Refusing to delete an empty or root path", 3);
             return false;
         }
+        // Destructive path: always decide on a fresh mount table, never a
+        // within-TTL snapshot.
+        refreshMountSnapshot();
         if (!mountTableReadable()) {
             logger.writeLine("Could not read /proc/mounts — refusing to delete " + path, 3);
             return false;
@@ -804,12 +994,14 @@ public class Core {
                 Thread.currentThread().interrupt();
                 break;
             }
+            invalidateMountCache(); // poll fresh each round, not the TTL snapshot
         }
         if (!safeDeleteTree(CHROOT_ROOT)) {
             logger.writeLine("Could not unmount the old chroot — refusing to delete it", 3);
             return false;
         }
-        boolean gone = !checkFolder(CHROOT_ROOT + "/bin") && !checkFolder(CHROOT_ROOT + "/usr");
+        boolean[] dirsLeft = checkFolders(CHROOT_ROOT + "/bin", CHROOT_ROOT + "/usr");
+        boolean gone = dirsLeft.length == 2 && !dirsLeft[0] && !dirsLeft[1];
         logger.writeLine(gone ? "Previous chroot removed" : "Previous chroot could not be removed",
                 gone ? 2 : 3);
         return gone;
@@ -817,6 +1009,7 @@ public class Core {
 
     public Boolean unmountCore(){
         customMegaCommand("/data/data/com.zalexdev.stryker/files/killroot");
+        invalidateMountCache();
         return mountTableReadable() && mountsUnder(CHROOT_ROOT).isEmpty();
     }
     public Boolean isMounted(){
@@ -824,7 +1017,7 @@ public class Core {
     }
     private boolean isChrootMounted(String root){
         boolean proc = false, sys = false, dev = false, sdcard = false;
-        for (String s : customCommand("cat /proc/mounts", true)) {
+        for (String s : mountSnapshot()) {
             if (s == null) continue;
             if (s.contains(" " + root + "/proc ")) proc = true;
             if (s.contains(" " + root + "/sys ")) sys = true;
@@ -836,34 +1029,28 @@ public class Core {
     public boolean isOldMounted(){
         return checkFolder("/data/local/stryker/beta/sdcard/Stryker");
     }
-    public boolean ping(String ip, int port,int timeout) {
+    private static boolean pingHttp(String url, int timeout) {
+        HttpURLConnection connection = null;
         try {
-            URI uri;
-            if(port !=443){uri = URI.create("http://" + ip + ":" + port + "/");}else{uri = URI.create("https://" + ip + "/"); }
-            HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
+            connection = (HttpURLConnection) URI.create(url).toURL().openConnection();
             connection.setRequestMethod("GET");
             connection.setConnectTimeout(timeout);
-            final Handler handler = new Handler(Looper.getMainLooper());
-            handler.postDelayed(connection::disconnect, timeout + 4000);
-            return connection.getResponseCode() >= 200 && !(connection.getResponseCode() == 404) && !(connection.getResponseCode() == 403);
+            connection.setReadTimeout(timeout);
+            int code = connection.getResponseCode();
+            return code >= 200 && code != 404 && code != 403;
         } catch (Exception e) {
             return false;
+        } finally {
+            if (connection != null) connection.disconnect();
         }
     }
 
+    public boolean ping(String ip, int port,int timeout) {
+        return pingHttp(port != 443 ? "http://" + ip + ":" + port + "/" : "https://" + ip + "/", timeout);
+    }
+
     public boolean ping(String ip, int timeout) {
-        try {
-            URI uri;
-            uri = URI.create("https://" + ip + "/");
-            HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
-            connection.setRequestMethod("GET");
-            connection.setConnectTimeout(timeout);
-            final Handler handler = new Handler(Looper.getMainLooper());
-            handler.postDelayed(connection::disconnect, timeout + 4000);
-            return connection.getResponseCode() >= 200 && !(connection.getResponseCode() == 404) && !(connection.getResponseCode() == 403);
-        } catch (Exception e) {
-            return false;
-        }
+        return pingHttp("https://" + ip + "/", timeout);
     }
 
     public void moveNext(ViewPager2 mPager) {
@@ -922,28 +1109,35 @@ public class Core {
 
     public enum Presence { YES, NO, UNKNOWN }
 
-    private static final String PROBE_MARK = "__STRYKER_PROBE__";
     private static final int PROBE_ATTEMPTS = 3;
     private static final long PROBE_RETRY_MS = 1200;
 
-    private Presence probe(String test, String path) {
-        logger.writeLine("Checking " + ("-d".equals(test) ? "folder " : "file ") + path, 1);
+    /**
+     * Batched presence probe: N paths answered by ONE `su` invocation
+     * (previously one spawn — plus up to 2 retries with 1.2s sleeps — per
+     * path). Paths are also shell-quoted now; the old code interpolated
+     * them raw, so a path containing spaces broke the test.
+     */
+    public Presence[] probePaths(String test, String... paths) {
+        if (paths == null || paths.length == 0) return new Presence[0];
+        Presence[] out = new Presence[paths.length];
         if (isRootless()) {
-            File f = new File(path);
-            boolean there = "-d".equals(test) ? f.isDirectory() : f.isFile();
-            return there ? Presence.YES : Presence.NO;
-        }
-        String cmd = "printf '" + PROBE_MARK + "%s\\n' \"$([ " + test + " " + path
-                + " ] && echo 1 || echo 0)\"";
-        for (int attempt = 0; attempt < PROBE_ATTEMPTS; attempt++) {
-            for (String line : customCommand(cmd, true)) {
-                if (line == null) continue;
-                int at = line.indexOf(PROBE_MARK);
-                if (at < 0) continue;
-                String value = line.substring(at + PROBE_MARK.length()).trim();
-                if (value.startsWith("1")) return Presence.YES;
-                if (value.startsWith("0")) return Presence.NO;
+            for (int i = 0; i < paths.length; i++) {
+                if (paths[i] == null) { out[i] = Presence.NO; continue; }
+                File f = new File(paths[i]);
+                boolean there = "-d".equals(test) ? f.isDirectory() : f.isFile();
+                out[i] = there ? Presence.YES : Presence.NO;
             }
+            return out;
+        }
+        ArrayList<String> conditions = new ArrayList<>(paths.length);
+        for (String p : paths) conditions.add(ProbeScript.fileTest(test, Apt.shellQuote(p)));
+        String cmd = ProbeScript.buildScript(conditions);
+        int[] codes = new int[paths.length];
+        Arrays.fill(codes, ProbeScript.UNKNOWN);
+        for (int attempt = 0; attempt < PROBE_ATTEMPTS; attempt++) {
+            codes = ProbeScript.parseProbeOutput(customCommand(cmd, true), paths.length);
+            if (ProbeScript.allResolved(codes)) break;
             if (attempt + 1 < PROBE_ATTEMPTS) {
                 try {
                     Thread.sleep(PROBE_RETRY_MS);
@@ -953,8 +1147,23 @@ public class Core {
                 }
             }
         }
-        logger.writeLine("No answer from su about " + path + " — treating it as unknown", 3);
-        return Presence.UNKNOWN;
+        int unknown = 0;
+        for (int i = 0; i < paths.length; i++) {
+            if (codes[i] == ProbeScript.YES) out[i] = Presence.YES;
+            else if (codes[i] == ProbeScript.NO) out[i] = Presence.NO;
+            else { out[i] = Presence.UNKNOWN; unknown++; }
+        }
+        if (unknown > 0) {
+            logger.writeLine("No answer from su about " + unknown + " of "
+                    + paths.length + " probed paths — treating them as unknown", 3);
+        }
+        return out;
+    }
+
+    private Presence probe(String test, String path) {
+        logger.writeLine("Checking " + ("-d".equals(test) ? "folder " : "file ") + path, 1);
+        Presence[] r = probePaths(test, path);
+        return r.length > 0 ? r[0] : Presence.UNKNOWN;
     }
 
     public Presence probeFile(String path)   { return probe("-f", path); }
@@ -967,6 +1176,22 @@ public class Core {
 
     public boolean checkFolder(String path){
         return probeFolder(path) == Presence.YES;
+    }
+
+    /** Batched {@link #checkFile(String)}: one `su` spawn for all paths. */
+    public boolean[] checkFiles(String... paths) {
+        Presence[] r = probePaths("-f", paths);
+        boolean[] out = new boolean[r.length];
+        for (int i = 0; i < r.length; i++) out[i] = r[i] == Presence.YES;
+        return out;
+    }
+
+    /** Batched {@link #checkFolder(String)}: one `su` spawn for all paths. */
+    public boolean[] checkFolders(String... paths) {
+        Presence[] r = probePaths("-d", paths);
+        boolean[] out = new boolean[r.length];
+        for (int i = 0; i < r.length; i++) out[i] = r[i] == Presence.YES;
+        return out;
     }
     public boolean checkMagiskNotification(){
         reCreateProcess();
@@ -1113,9 +1338,9 @@ public class Core {
         return pumpProcess(generateSuProcess(), terminated(command) + "exit\nexit\n",
                 true, tool, false, idleLimitMs);
     }
-    public void threadCommand(String cmd){new Thread(() -> customCommand(cmd)).start();}
+    public void threadCommand(String cmd){StrykerThreads.io().execute(() -> customCommand(cmd));}
 
-    public void threadChrootCommand(String cmd){new Thread(() -> customChrootCommand(cmd)).start();}
+    public void threadChrootCommand(String cmd){StrykerThreads.io().execute(() -> customChrootCommand(cmd));}
 
 
     public ArrayList<String> customMegaCommand(String command){
@@ -1303,47 +1528,67 @@ public class Core {
 
 
     public String getVendorByMacFromDB(String mac){
-        String vendor = "";
-        if (mac == null || mac.length() < 8) return vendor;
-        try {
-            if (db == null || !db.isOpen()){
-                db = SQLiteDatabase.openDatabase("/data/data/com.zalexdev.stryker/files/vendors.db", null, SQLiteDatabase.OPEN_READONLY);
-            }
-            Cursor cursor = db.rawQuery("select MacPrefix,VendorName from macvendor where MacPrefix LIKE '%"+mac.substring(0,8).toUpperCase(Locale.ROOT)+"%' COLLATE NOCASE", null);
-            if (cursor.moveToFirst()) {
-                String name = cursor.getString(1);
-                if (name != null) vendor = name;
-            }
-            cursor.close();
-
-
-        } catch (Exception e) {
-            e.printStackTrace();
+        if (mac == null || mac.length() < 8) return "";
+        // Keyed by OUI prefix: adapters call this on every bind/scan row,
+        // and the old code ran a full-table LIKE '%...%' scan per call.
+        // Misses are cached too — unknown OUIs are the common case.
+        String prefix = mac.substring(0,8).toUpperCase(Locale.ROOT);
+        synchronized (vendorCache) {
+            String hit = vendorCache.get(prefix);
+            if (hit != null) return hit;
         }
-        return toTitleCase(vendor);
+        String vendor = "";
+        synchronized (dbLock) {
+            Cursor cursor = null;
+            try {
+                if (db == null || !db.isOpen()){
+                    db = SQLiteDatabase.openDatabase("/data/data/com.zalexdev.stryker/files/vendors.db", null, SQLiteDatabase.OPEN_READONLY);
+                }
+                cursor = db.rawQuery("select MacPrefix,VendorName from macvendor where MacPrefix LIKE '%"+prefix+"%' COLLATE NOCASE", null);
+                if (cursor.moveToFirst()) {
+                    String name = cursor.getString(1);
+                    if (name != null) vendor = name;
+                }
+            } catch (Exception e) {
+                e.printStackTrace();
+            } finally {
+                if (cursor != null) cursor.close();
+            }
+        }
+        String titled = toTitleCase(vendor);
+        synchronized (vendorCache) { vendorCache.put(prefix, titled); }
+        return titled;
     }
     public String getDeviceByCodeNameFromDB(String codename){
-        String model = "";
-        try {
-            if (dbCodename == null || !dbCodename.isOpen()){
-                dbCodename = SQLiteDatabase.openDatabase("/data/data/com.zalexdev.stryker/files/codenames.db", null, SQLiteDatabase.OPEN_READONLY);
-            }
-            Cursor cursor = dbCodename.rawQuery("SELECT manufacture,model FROM codename WHERE codename = '"+codename+"';", null);
-
-            if (cursor.moveToFirst()) {
-                String make = cursor.getString(0);
-                String name = cursor.getString(1);
-                if (make == null) make = "";
-                if (name == null) name = "";
-                model = (make + " " + (make.isEmpty() ? name : name.replace(make, ""))).trim();
-            }
-            cursor.close();
-
-
-        } catch (Exception e) {
-            e.printStackTrace();
+        if (codename == null || codename.isEmpty()) return "";
+        synchronized (codenameCache) {
+            String hit = codenameCache.get(codename);
+            if (hit != null) return hit;
         }
-        return toTitleCase(model);
+        String model = "";
+        synchronized (dbLock) {
+            Cursor cursor = null;
+            try {
+                if (dbCodename == null || !dbCodename.isOpen()){
+                    dbCodename = SQLiteDatabase.openDatabase("/data/data/com.zalexdev.stryker/files/codenames.db", null, SQLiteDatabase.OPEN_READONLY);
+                }
+                cursor = dbCodename.rawQuery("SELECT manufacture,model FROM codename WHERE codename = '"+codename+"';", null);
+                if (cursor.moveToFirst()) {
+                    String make = cursor.getString(0);
+                    String name = cursor.getString(1);
+                    if (make == null) make = "";
+                    if (name == null) name = "";
+                    model = (make + " " + (make.isEmpty() ? name : name.replace(make, ""))).trim();
+                }
+            } catch (Exception e) {
+                e.printStackTrace();
+            } finally {
+                if (cursor != null) cursor.close();
+            }
+        }
+        String titled = toTitleCase(model);
+        synchronized (codenameCache) { codenameCache.put(codename, titled); }
+        return titled;
     }
     public static String toTitleCase(String givenString) {
         if (givenString == null) return "";
@@ -1532,7 +1777,7 @@ public class Core {
         }
     }
 
-    public void putRouters(ArrayList<String> routers){if (routers.size() > 0){ putListString("routers",routers);}}
+    public void putRouters(ArrayList<String> routers){if (routers.size() > 0){ putListString("routers",routers); normalizedRoutersCache = null; }}
 
     public ArrayList<String> getRouters(){
         return getListString("routers");

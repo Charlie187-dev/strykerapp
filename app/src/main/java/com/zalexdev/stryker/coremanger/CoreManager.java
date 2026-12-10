@@ -38,6 +38,7 @@ import com.zalexdev.stryker.custom.Package;
 import com.zalexdev.stryker.engine.Apt;
 import com.zalexdev.stryker.install.InstallService;
 import com.zalexdev.stryker.utils.Core;
+import com.zalexdev.stryker.utils.StrykerThreads;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -194,13 +195,16 @@ public class CoreManager extends Fragment {
     }
 
     private void refreshToolRows() {
-        new Thread(() -> {
-            Map<String, Boolean> installed = new LinkedHashMap<>();
+        StrykerThreads.io().execute(() -> {
             Map<String, String> statuses = new LinkedHashMap<>();
-            for (ToolDef def : TOOLS) {
-                statuses.put(def.id, InstallService.reconcileStatus(context, core, def.id));
-                installed.put(def.id, core.isToolInstalled(def.id));
+            String[] ids = new String[TOOLS.length];
+            for (int i = 0; i < TOOLS.length; i++) {
+                ids[i] = TOOLS[i].id;
+                statuses.put(TOOLS[i].id, InstallService.reconcileStatus(context, core, TOOLS[i].id));
             }
+            // One batched guest-shell probe for all tools (was: up to 2 su
+            // spawns per tool, sequentially, on every refresh).
+            Map<String, Boolean> installed = core.isToolsInstalled(ids);
             ui(() -> {
                 for (ToolDef def : TOOLS) {
                     ToolRow row = toolRows.get(def.id);
@@ -210,7 +214,7 @@ public class CoreManager extends Fragment {
                     applyToolRow(row, isInstalled, installing);
                 }
             });
-        }, "tools-refresh").start();
+        });
     }
 
     private void applyToolRow(ToolRow row, boolean installed, boolean installing) {

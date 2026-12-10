@@ -748,14 +748,17 @@ public class LocalAdapter extends RecyclerView.Adapter<LocalAdapter.ViewHolder> 
         run_custom.setOnClickListener(view -> {
             try {
                 core.updateExploits();
-                String[] exploits = new String[core.getExploits().size()];
-                for (int i = 0; i < core.getExploits().size(); i++) {
-                    exploits[i] = core.getExploits().get(i).getTitle();
+                // Hoisted: previously getExploits() (full prefs read + JSON
+                // parse of every exploit) ran 2+ times per loop iteration.
+                final ArrayList<Exploit> exploitList = core.getExploits();
+                String[] exploits = new String[exploitList.size()];
+                for (int i = 0; i < exploitList.size(); i++) {
+                    exploits[i] = exploitList.get(i).getTitle();
                 }
                 AlertDialog.Builder builder = new AlertDialog.Builder(activity);
                 builder.setTitle("Select Exploit");
                 builder.setItems(exploits, (dialogInterface, i) -> {
-                    Exploit exploit = core.getExploits().get(i);
+                    Exploit exploit = exploitList.get(i);
                     exploit.setIp(device.getIp());
                     exploit.setGw(getGateway());
                     final String[] cmd = {exploit.genereteLaunchCommand()};
